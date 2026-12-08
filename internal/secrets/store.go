@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"slices"
 	"sort"
@@ -60,6 +61,15 @@ type entry struct {
 	value []byte     // guarded by Store.mu; nil unless state is ok
 }
 
+// Gate lets one fetch command run at a time. Fetch commands often share one
+// agent (a gpg agent, a password manager CLI, a Touch ID prompt) that fails
+// some parallel requests at random, so the broker gives one gate to the stores
+// of all its namespaces.
+type Gate chan struct{}
+
+// NewGate makes an open gate.
+func NewGate() Gate { return make(Gate, 1) }
+
 // Store is safe for concurrent use.
 type Store struct {
 	ns      string
@@ -67,6 +77,7 @@ type Store struct {
 	log     *eventlog.Log
 	retire  func(name string, v []byte)
 	env     []string // of the fetch commands; nil: the broker's own
+	gate    Gate
 	mu      sync.RWMutex
 	entries map[string]*entry
 	closed  bool // guarded by mu; set by Wipe
@@ -77,9 +88,10 @@ type Store struct {
 // copy of the old value first, while the store still serves it: an upstream
 // may have stored the value, so the answer scrub must still know it. retire
 // owns the copy and runs with no lock of the store held. env is the
-// environment of the fetch commands; nil means the broker's own.
-func NewStore(ns string, defs []config.Secret, timeout time.Duration, log *eventlog.Log, retire func(name string, v []byte), env []string) *Store {
-	s := &Store{ns: ns, timeout: timeout, log: log, retire: retire, env: env, entries: map[string]*entry{}}
+// environment of the fetch commands; nil means the broker's own. Each fetch
+// command waits for gate first.
+func NewStore(ns string, defs []config.Secret, timeout time.Duration, log *eventlog.Log, retire func(name string, v []byte), env []string, gate Gate) *Store {
+	s := &Store{ns: ns, timeout: timeout, log: log, retire: retire, env: env, gate: gate, entries: map[string]*entry{}}
 	for _, d := range defs {
 		s.entries[d.Name] = &entry{def: d, state: Status{
 			Name: d.Name, Placeholder: placeholder.Format(ns, d.Name), State: StatePending,
@@ -89,18 +101,12 @@ func NewStore(ns string, defs []config.Secret, timeout time.Duration, log *event
 	return s
 }
 
-// FetchAll runs every fetch at the same time and returns when all are done,
-// so one slow command does not hold back the other secrets.
+// FetchAll fetches every secret, one after the other in the order of their
+// names, and returns when all are done.
 func (s *Store) FetchAll(ctx context.Context) {
-	var wg sync.WaitGroup
-	for name := range s.entries {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = s.Fetch(ctx, name) // the outcome is in the status and the log
-		}()
+	for _, name := range slices.Sorted(maps.Keys(s.entries)) {
+		_ = s.Fetch(ctx, name) // the outcome is in the status and the log
 	}
-	wg.Wait()
 }
 
 // Fetch runs the command of one secret. A second Fetch of the same secret
@@ -113,9 +119,21 @@ func (s *Store) Fetch(ctx context.Context, name string) error {
 	e.run.Lock()
 	defer e.run.Unlock()
 
-	value, exit, err := s.runCommand(ctx, e.def.Command)
+	value, exit, err := s.runGated(ctx, e.def.Command)
 	s.record(e, value, exit, err)
 	return err
+}
+
+// runGated waits for the gate, then runs the command; the timeout of the
+// command starts only then. A context that ends during the wait stops it.
+func (s *Store) runGated(ctx context.Context, argv []string) ([]byte, int, error) {
+	select {
+	case s.gate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, -1, fail("cancelled")
+	}
+	defer func() { <-s.gate }()
+	return s.runCommand(ctx, argv)
 }
 
 // record runs under e.run, so only Wipe can change e.value meanwhile.

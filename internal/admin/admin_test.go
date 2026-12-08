@@ -21,7 +21,8 @@ import (
 
 type fakeBackend struct {
 	mu        sync.Mutex
-	refreshed []string // "ns/secret"
+	delay     time.Duration // of a refresh
+	refreshed []string      // "ns/secret"
 	reloads   int
 	revealed  [][]byte // every slice Reveal returned, kept to check it is wiped
 }
@@ -40,7 +41,9 @@ func (f *fakeBackend) Status(ns string) ([]NamespaceStatus, error) {
 func (f *fakeBackend) Refresh(_ context.Context, ns, secret string) ([]NamespaceStatus, error) {
 	f.mu.Lock()
 	f.refreshed = append(f.refreshed, ns+"/"+secret)
+	delay := f.delay
 	f.mu.Unlock()
+	time.Sleep(delay)
 	return f.Status(ns)
 }
 
@@ -133,6 +136,40 @@ func TestRefreshOneSecret(t *testing.T) {
 	defer b.mu.Unlock()
 	if len(b.refreshed) != 1 || b.refreshed[0] != "t1/api-key" {
 		t.Fatalf("refreshed %v", b.refreshed)
+	}
+}
+
+// A refresh runs its fetches one at a time, maybe behind the fetches of other
+// namespaces, so it can take longer than the client's wait. While it runs, the
+// broker sends a line with no namespaces every refreshKeepAlive, and the
+// client's wait counts from its last line.
+func TestRefreshKeepsClientWaiting(t *testing.T) {
+	old := refreshKeepAlive
+	refreshKeepAlive = 100 * time.Millisecond
+	t.Cleanup(func() { refreshKeepAlive = old }) // runs after the server's cleanup
+	state, b, _, _ := serve(t)
+	b.mu.Lock()
+	b.delay = time.Second
+	b.mu.Unlock()
+	c, err := DialWaits(state, Waits{Answer: 150 * time.Millisecond, Fetch: 150 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Response
+	if err := c.Do(Request{Op: "refresh", Namespace: "t1"}, func(r Response) error {
+		got = append(got, r)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	last := len(got) - 1
+	if last < 1 || len(got[last].Namespaces) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	for _, r := range got[:last] {
+		if !r.OK || len(r.Namespaces) != 0 || r.Error != "" {
+			t.Fatalf("keep-alive line %+v", r)
+		}
 	}
 }
 

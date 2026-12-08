@@ -46,7 +46,10 @@ http:
   hold a value.
 - A value under 8 bytes is refused: the scrub could not tell it from normal text.
 - The broker fetches at `serve` start, at a reload of the namespace, and on `sbx-broker refresh`. It never fetches on
-  a timer. All secrets of a namespace are fetched at the same time, so one slow command does not hold back the others.
+  a timer. It runs one fetch command at a time, across all namespaces, and the secrets of a namespace in the order of
+  their names: fetch commands often share one agent (a gpg agent, a password manager CLI) that fails some parallel
+  requests at random. The timeout of a command starts when the command starts, not while it waits for its turn. So a
+  slow command holds back the others, at most for its timeout.
 - The value lives in the broker's memory only. The broker locks its memory pages where the OS allows it, and zeroes a
   value it no longer needs.
 

@@ -54,7 +54,8 @@ no broker runs (start it with: sbx-broker serve, or as a service with: sbx-broke
 When the broker goes away later, the header shows the same line and the TUI keeps asking.
 
 A broker can accept on the socket and never answer, for example a `serve` stopped with `ctrl+z`. Every request but
-`log -f` waits at most 5 s for its answer (`refresh`: `SBX_BROKER_FETCH_TIMEOUT` plus 5 s), then gives up with
+`log -f` waits at most 5 s for each line of its answer (`refresh`: `SBX_BROKER_FETCH_TIMEOUT` plus 5 s; a running
+refresh sends a line every 2 s, as its fetches run one at a time and can take longer), then gives up with
 `the broker does not answer`. A command prints `sbx-broker: the broker does not answer` and exits 1; the TUI's start does
 the same; a running TUI shows `the broker does not answer` in its header and keeps asking.
 

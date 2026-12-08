@@ -324,7 +324,7 @@ func (s *Server) do(ctx context.Context, req Request, enc *json.Encoder, w io.Wr
 			reply(nil, errors.New("refresh needs a namespace"))
 			return
 		}
-		reply(s.b.Refresh(ctx, req.Namespace, req.Secret))
+		s.refreshOp(ctx, req, enc, reply)
 	case "reload":
 		reply(nil, s.b.Reload(ctx))
 	case "log":
@@ -337,6 +337,37 @@ func (s *Server) do(ctx context.Context, req Request, enc *json.Encoder, w io.Wr
 		s.revealOp(req, enc, w)
 	default:
 		reply(nil, fmt.Errorf("unknown op %s", req.Op))
+	}
+}
+
+// refreshKeepAlive is how often a running refresh sends a line with no
+// namespaces. It is well under AnswerWait. A var, so a test can shorten it.
+var refreshKeepAlive = 2 * time.Second
+
+// refreshOp runs the refresh and replies with its result. Until then it sends
+// a line with no namespaces every refreshKeepAlive: the fetches run one at a
+// time, maybe behind the fetches of other namespaces, so a refresh can take
+// longer than a client's wait, which counts from the client's last line.
+func (s *Server) refreshOp(ctx context.Context, req Request, enc *json.Encoder, reply func([]NamespaceStatus, error)) {
+	type result struct {
+		nss []NamespaceStatus
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		nss, err := s.b.Refresh(ctx, req.Namespace, req.Secret)
+		done <- result{nss, err}
+	}()
+	tick := time.NewTicker(refreshKeepAlive)
+	defer tick.Stop()
+	for {
+		select {
+		case r := <-done:
+			reply(r.nss, r.err)
+			return
+		case <-tick.C:
+			_ = enc.Encode(Response{OK: true}) // a gone client: the refresh still ends
+		}
 	}
 }
 
@@ -429,10 +460,11 @@ type Client struct {
 	w    Waits
 }
 
-// Waits are how long a Client waits for the whole answer of a request before
-// it gives up with ErrNoAnswer: a broker can accept and never answer (a serve
-// stopped with ctrl+z, or one that hangs). A follow waits as long as the
-// caller wants. A zero field takes its default.
+// Waits are how long a Client waits for the next line of an answer before it
+// gives up with ErrNoAnswer: a broker can accept and never answer (a serve
+// stopped with ctrl+z, or one that hangs). A running refresh sends a line
+// every refreshKeepAlive. A follow waits as long as the caller wants. A zero
+// field takes its default.
 type Waits struct {
 	// Answer is the wait of every request but a refresh and a follow;
 	// default AnswerWait.
@@ -486,14 +518,20 @@ func DialWaits(stateDir string, w Waits) (*Client, error) {
 
 // Do sends req and calls each for every response, until the broker closes
 // the connection or each returns an error. A response with ok false ends Do
-// with its error. With no whole answer within the wait of req (see Waits) it
-// returns ErrNoAnswer. Do closes the connection.
+// with its error. With no line within the wait of req (see Waits), counted
+// from the request and then from each line, it returns ErrNoAnswer. Do closes
+// the connection.
 func (c *Client) Do(req Request, each func(Response) error) error {
 	defer c.conn.Close()
-	if wait, ok := c.w.of(req); ok {
-		if err := c.conn.SetDeadline(time.Now().Add(wait)); err != nil {
-			return err
+	wait, hasWait := c.w.of(req)
+	extend := func() error {
+		if !hasWait {
+			return nil
 		}
+		return c.conn.SetDeadline(time.Now().Add(wait))
+	}
+	if err := extend(); err != nil {
+		return err
 	}
 	line, err := json.Marshal(req)
 	if err != nil {
@@ -510,6 +548,9 @@ func (c *Client) Do(req Request, each func(Response) error) error {
 				return nil
 			}
 			return noAnswer(err)
+		}
+		if err := extend(); err != nil {
+			return err
 		}
 		if !resp.OK {
 			if resp.Error == "" {

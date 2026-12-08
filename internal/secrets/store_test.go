@@ -25,7 +25,34 @@ func newRetiringStore(t *testing.T, timeout time.Duration, retire func(string, [
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = log.Close() })
-	return NewStore("t1", defs, timeout, log, retire, nil), path
+	return NewStore("t1", defs, timeout, log, retire, nil, NewGate()), path
+}
+
+// runLogged is a fetch command that writes start and end lines of its name to
+// the file log around a pause, then prints a value.
+func runLogged(name, log string, pause string) config.Secret {
+	return def(name, "sh", "-c",
+		"echo start-"+name+" >>"+log+"; sleep "+pause+"; echo end-"+name+" >>"+log+"; printf value-"+name+"-1234")
+}
+
+// assertOneAtATime fails unless each start line of the log is followed by the
+// end line of the same name.
+func assertOneAtATime(t *testing.T, log string, n int) {
+	t.Helper()
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Fields(string(b))
+	if len(lines) != 2*n {
+		t.Fatalf("log %q, want %d lines", lines, 2*n)
+	}
+	for i := 0; i < len(lines); i += 2 {
+		name, ok := strings.CutPrefix(lines[i], "start-")
+		if !ok || lines[i+1] != "end-"+name {
+			t.Fatalf("fetches overlap: %q", lines)
+		}
+	}
 }
 
 // A fetch that drops or changes an ok value hands a copy of the old value to
@@ -209,33 +236,87 @@ func TestPendingBeforeFetch(t *testing.T) {
 	}
 }
 
-func TestFetchAllRunsInParallel(t *testing.T) {
+// The fetch commands often share one agent (a gpg agent, a password manager
+// CLI) that fails some parallel requests, so FetchAll runs them one at a time,
+// in the order of their names.
+func TestFetchAllRunsOneAtATime(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs")
 	s, _ := newTestStore(t, 10*time.Second,
-		def("slow", "sh", "-c", "sleep 3; printf value-slow-1"),
-		def("quick", "printf", "value-quick-1"))
-	done := make(chan struct{})
-	go func() { s.FetchAll(context.Background()); close(done) }()
-	deadline := time.Now().Add(time.Second)
-	for {
-		if _, st := s.Lookup("quick"); st == StateOK {
-			break
+		runLogged("c", log, "0.1"), runLogged("a", log, "0.1"), runLogged("d", log, "0.1"), runLogged("b", log, "0.1"))
+	s.FetchAll(context.Background())
+	assertOneAtATime(t, log, 4)
+	if b, _ := os.ReadFile(log); strings.Join(strings.Fields(string(b)), " ") !=
+		"start-a end-a start-b end-b start-c end-c start-d end-d" {
+		t.Fatalf("order %q", b)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if _, st := s.Lookup(name); st != StateOK {
+			t.Fatalf("%s is %s", name, st)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("quick not ok within 1s")
+	}
+}
+
+// Stores that share a gate (the namespaces of one broker) run their commands
+// one at a time too, also a single Fetch against a FetchAll.
+func TestSharedGateAcrossStores(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs")
+	gate := NewGate()
+	mk := func(ns string, defs ...config.Secret) *Store {
+		l, err := eventlog.Open(filepath.Join(t.TempDir(), "broker.log"), 100, 1<<20)
+		if err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		t.Cleanup(func() { _ = l.Close() })
+		return NewStore(ns, defs, 10*time.Second, l, nil, nil, gate)
 	}
-	select {
-	case <-done:
-		t.Fatal("FetchAll returned before the slow fetch ended")
-	default:
+	s1 := mk("n1", runLogged("a", log, "0.2"), runLogged("b", log, "0.2"))
+	s2 := mk("n2", runLogged("c", log, "0.2"), runLogged("d", log, "0.2"))
+	done := make(chan struct{}, 3)
+	go func() { s1.FetchAll(context.Background()); done <- struct{}{} }()
+	go func() { s2.FetchAll(context.Background()); done <- struct{}{} }()
+	go func() { _ = s2.Fetch(context.Background(), "c"); done <- struct{}{} }()
+	for range 3 {
+		<-done
 	}
-	if _, st := s.Lookup("slow"); st != StatePending {
-		t.Fatalf("slow is %s", st)
+	assertOneAtATime(t, log, 5)
+}
+
+// The timeout counts from the start of the command, not from the wait for
+// the gate: a queue of fetches that each take less than the timeout all pass.
+func TestTimeoutStartsAtTheGate(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "runs")
+	s, _ := newTestStore(t, time.Second,
+		runLogged("a", log, "0.6"), runLogged("b", log, "0.6"), runLogged("c", log, "0.6"))
+	s.FetchAll(context.Background())
+	for _, name := range []string{"a", "b", "c"} {
+		if st := status(t, s, name); st.State != StateOK {
+			t.Fatalf("%s: %+v", name, st)
+		}
 	}
-	<-done
-	if _, st := s.Lookup("slow"); st != StateOK {
-		t.Fatalf("slow is %s after FetchAll", st)
+}
+
+// A fetch that waits for the gate stops when its context ends (the namespace
+// stops), without waiting for the command that holds the gate.
+func TestWaitForGateStopsOnCancel(t *testing.T) {
+	gate := NewGate()
+	gate <- struct{}{} // another namespace's command holds it
+	l, err := eventlog.Open(filepath.Join(t.TempDir(), "broker.log"), 100, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	s := NewStore("t1", []config.Secret{def("a", "printf", "value-1234")}, 10*time.Second, l, nil, nil, gate)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := s.Fetch(ctx, "a"); err == nil {
+		t.Fatal("want error")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("took %s", d)
+	}
+	if st := status(t, s, "a"); st.State != StateFailed || st.Err != "cancelled" {
+		t.Fatalf("status %+v", st)
 	}
 }
 

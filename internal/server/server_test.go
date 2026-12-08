@@ -369,6 +369,31 @@ func TestServeOpensListenersBeforeFetchEnds(t *testing.T) {
 	}
 }
 
+// The namespaces of one broker share one gate: their fetch commands run one at
+// a time too, as they may share one agent (a gpg agent) that fails some
+// parallel requests.
+func TestServeFetchesOneAtATimeAcrossNamespaces(t *testing.T) {
+	t.Parallel()
+	cfg, state := dirs(t)
+	log := filepath.Join(t.TempDir(), "runs")
+	cmd := func(name string) string {
+		return secretYAML(name, "sh", "-c",
+			"echo start >>"+log+"; sleep 0.3; echo end >>"+log+"; printf value-"+name+"-1234")
+	}
+	writeNS(t, cfg, "t1", nsYAML([]string{cmd("a"), cmd("b")}, nil))
+	writeNS(t, cfg, "t2", nsYAML([]string{cmd("c"), cmd("d")}, nil))
+	start(t, cfg, state)
+	waitOK(t, state, "t1", "a", "b")
+	waitOK(t, state, "t2", "c", "d")
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(strings.Fields(string(b)), " "); got != strings.Repeat("start end ", 3)+"start end" {
+		t.Fatalf("fetches overlap: %s", got)
+	}
+}
+
 func TestServeSecondInstance(t *testing.T) {
 	t.Parallel()
 	cfg, state := dirs(t)
@@ -1023,7 +1048,7 @@ func TestListenRetriesHeldPort(t *testing.T) {
 	t.Parallel()
 	cfg, state := dirs(t)
 	b := testBroker(t, cfg, state)
-	store := nsSecrets{Store: secrets.NewStore("t1", nil, time.Second, b.log, nil, nil), ns: "t1", red: b.red}
+	store := nsSecrets{Store: secrets.NewStore("t1", nil, time.Second, b.log, nil, nil, secrets.NewGate()), ns: "t1", red: b.red}
 	hold := func() (int, net.Listener) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

@@ -63,6 +63,11 @@ Do not approve the request by hand.
   `PASSWORD_STORE_DIR` or `SSH_AUTH_SOCK` gets them through `env`, for example
   `command: ["env", "GNUPGHOME=/Users/<you>/.gnupg", "gpg", "--decrypt", "/Users/<you>/secrets/<name>.gpg"]`.
   `SSH_AUTH_SOCK` changes with each login, so a fixed value breaks after a reboot.
+- **A different secret fails on each refresh, with an agent error such as `gpg: decryption failed: No secret key`:** the
+  fetch commands ran at the same time and the agent failed some of them. The broker runs one fetch command at a time,
+  so update it. A fetch that fails alone too has another cause: run its command in a terminal.
+- **A refresh or the start takes long:** the fetch commands run one at a time. A command that waits for its timeout
+  holds back the others: `sbx-broker status` shows it as `pending`; fix or remove it.
 - **`install` refuses: `a broker already runs on <socket>, not as the launchd agent`:** a `serve` runs, for example in
   a terminal tab. Stop it, then run `sbx-broker install` again.
 - **`install` fails: `a broker answers, but it is not the launchd agent (the agent has no running process)`:** another
@@ -71,7 +76,8 @@ Do not approve the request by hand.
 - **`install` fails with a `launchctl bootstrap` error:** the plist stays in `~/Library/LaunchAgents`.
   `sbx-broker uninstall` removes it.
 - **`the broker does not answer`** (a command, the TUI's header, or the TUI's start): a broker accepted the connection
-  on `admin.sock` but sent no answer within 5 s (a `refresh` waits `SBX_BROKER_FETCH_TIMEOUT` plus 5 s). Most often a
+  on `admin.sock` but sent no answer within 5 s (a `refresh` waits `SBX_BROKER_FETCH_TIMEOUT` plus 5 s for each next
+  line; a running refresh sends one every 2 s). Most often a
   `serve` in a terminal was stopped with `ctrl+z`: run `fg` in that terminal, or stop it. Else the broker hangs: stop it
   (`kill <pid>`; for the launchd agent `sbx-broker uninstall`), then start it again. The running TUI keeps asking every
   2 s and shows the broker again when it answers.

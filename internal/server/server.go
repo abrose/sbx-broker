@@ -209,7 +209,8 @@ func (st *nsState) status(log *eventlog.Log) admin.NamespaceStatus {
 
 type broker struct {
 	opt       Options
-	fetchEnv  []string // the environment Run started with, for the fetch commands
+	fetchEnv  []string     // the environment Run started with, for the fetch commands
+	gate      secrets.Gate // one fetch command at a time, across all namespaces
 	log       *eventlog.Log
 	red       *redactor
 	fetchCtx  context.Context // the parent of every namespace's fetches
@@ -230,7 +231,7 @@ type broker struct {
 func newBroker(opt Options, log *eventlog.Log) *broker {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &broker{
-		opt: opt, log: log, red: &redactor{ns: map[string]*redactNS{}},
+		opt: opt, log: log, red: &redactor{ns: map[string]*redactNS{}}, gate: secrets.NewGate(),
 		fetchCtx: ctx, fetchStop: cancel, reloads: make(chan chan struct{}),
 		stamps: map[string]stamp{}, seen: map[string]stamp{}, refused: map[string]bool{},
 		nss: map[string]*nsState{},
@@ -495,7 +496,7 @@ func (b *broker) start(cfg *config.Namespace, verb string, held map[int]bool) *n
 	retire := func(name string, v []byte) { b.red.retireOne(cfg.Name, name, v) }
 	st := &nsState{
 		cfg:     cfg,
-		store:   secrets.NewStore(cfg.Name, cfg.Secrets, b.opt.FetchTimeout, b.log, retire, b.fetchEnv),
+		store:   secrets.NewStore(cfg.Name, cfg.Secrets, b.opt.FetchTimeout, b.log, retire, b.fetchEnv, b.gate),
 		ports:   map[int]bool{},
 		fetched: make(chan struct{}),
 	}
