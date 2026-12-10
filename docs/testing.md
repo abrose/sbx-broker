@@ -6,7 +6,7 @@ The broker is proved at three levels:
 |---|---|---|
 | Unit | `go test ./...` | Go |
 | Integration | `go test -tags integration ./test/integration/` | Docker; the fixed ports 29691 to 29695 free |
-| End to end | `go test -tags e2e -timeout 20m ./test/e2e/` | sbx; the `sbx-instance` wrapper of sbx-instances in `PATH`, with the instance `check` selected for this folder; the template `sbx-stack-base:0` in that instance |
+| End to end | `go test -tags e2e -timeout 20m ./test/e2e/` | sbx; the `sbx-instance` wrapper of sbx-instances in `PATH`, with the instance `check` selected for this folder; the template `sbx-stack-base:1` in that instance |
 | launchd | `go test -tags launchd -run TestLaunchdAgent -v ./internal/launchd` | macOS, a logged-in GUI session (the `gui/<uid>` domain) |
 
 Go caches a passing result and then prints `(cached)` without running the proof. Add `-count=1` to run it again, for
@@ -63,7 +63,7 @@ the block.
 - The test runs sbx only in the instance `check`. Plain `sbx` must be the wrapper of sbx-instances, which picks the
   instance from the marker file `.sbx-instance` above this folder; `sbx-instance which` must say `check`.
 - The test stops at once when `sbx-instance` is not in `PATH` or names another instance.
-- The instance needs the template `sbx-stack-base:0` (loaded by `build.sh` of sbx-stack-base).
+- The instance needs the template `sbx-stack-base:1` (loaded by `build.sh` of sbx-stack-base).
 
 ### A pending approval
 

@@ -4,7 +4,7 @@
 // and the recorder mock run on this Mac, the test client runs the cases of
 // test/cases inside the sandbox check-broker, and the test kit opens only
 // the ports of the namespace t1. It needs sbx, the instance check and the
-// template sbx-stack-base:0.
+// template sbx-stack-base:1.
 package e2e
 
 import (

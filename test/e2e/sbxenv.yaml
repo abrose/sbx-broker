@@ -1,10 +1,10 @@
 schemaVersion: "1"
-agent: sbx-kit-claude
+agent: claude
 kits:
-  - docker.io/docker/sbx-kit-claude:latest
+  - docker.io/sbx/claude:latest
   - ./kit
 sandboxOptions:
-  template: sbx-stack-base:0
+  template: sbx-stack-base:1
   pullPolicy: never
   skills: "off"
 workspace: ./ws
